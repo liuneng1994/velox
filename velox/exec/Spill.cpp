@@ -375,6 +375,12 @@ int32_t SpillMergeStream::compare(const MergeStream& other) const {
   return compareWithPrefix(static_cast<const SpillMergeStream&>(other));
 }
 
+RowVectorPtr SpillMergeStream::detachCurrentBatch() {
+  VELOX_CHECK(!closed_);
+  hasCachedPrefix_ = false;
+  return std::move(rowVector_);
+}
+
 void SpillMergeStream::close() {
   VELOX_CHECK(!closed_);
   closed_ = true;

@@ -823,6 +823,16 @@ class QueryConfig {
       false,
       "Enable prefix sort in spill instead of timsort.")
 
+  /// Enables parallel single-copy gatherCopy batches during SortBuffer spill
+  /// merge when a spill executor is configured.
+  VELOX_QUERY_CONFIG(
+      kSpillParallelMergeEnabled,
+      spillParallelMergeEnabled,
+      "spill_parallel_merge_enabled",
+      bool,
+      true,
+      "Enable parallel gatherCopy batches during SortBuffer spill merge.")
+
   /// Specifies spill write buffer size in bytes. 0 disables buffering.
   VELOX_QUERY_CONFIG(
       kSpillWriteBufferSize,

@@ -79,6 +79,11 @@ class SpillMergeStream : public MergeStream {
     return rowVector_;
   }
 
+  /// Transfers ownership of the current 'rowVector_' batch out of the stream
+  /// right before calling pop() on the last row of the batch so background
+  /// gather tasks can read from the detached batch without racing nextBatch().
+  RowVectorPtr detachCurrentBatch();
+
   /// Invoked to get the current row index in 'rowVector_'. If 'isLastRow' is
   /// not null, it is set to true if current row is the last one in the current
   /// batch, in which case the caller must call copy out current batch data if
@@ -121,7 +126,7 @@ class SpillMergeStream : public MergeStream {
   // loads the next 'rowVector' and sets 'decoded_' if this is initialized.
   void setNextBatch() {
     nextBatch();
-    if (!decoded_.empty()) {
+    if (!closed_ && !decoded_.empty()) {
       ensureRows();
       for (auto i = 0; i < decoded_.size(); ++i) {
         decoded_[i].decode(*rowVector_->childAt(i), rows_);
