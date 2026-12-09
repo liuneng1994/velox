@@ -634,10 +634,6 @@ Spilling
      - false
      - Enable the prefix sort or fallback to timsort in spill. The prefix sort is faster than std::sort but requires the
        memory to build normalized prefix keys, which might have potential risk of running out of server memory.
-   * - spill_parallel_merge_enabled
-     - bool
-     - true
-     - Enable parallel single-copy gatherCopy batches during SortBuffer spill merge when a spill executor is configured.
    * - spiller_start_partition_bit
      - integer
      - 29
