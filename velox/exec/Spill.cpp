@@ -15,12 +15,17 @@
  */
 
 #include "velox/exec/Spill.h"
+
+#include <bit>
+
 #include "velox/common/Casts.h"
 #include "velox/common/base/RuntimeMetrics.h"
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/exec/OperatorUtils.h"
+#include "velox/exec/prefixsort/PrefixSortEncoder.h"
 #include "velox/serializers/PrestoSerializer.h"
+#include "velox/vector/FlatVector.h"
 
 using facebook::velox::common::testutil::TestValue;
 
@@ -91,19 +96,248 @@ void testingGatherMerge(
       target, mergeTree, totalNumRows, bufferSources, bufferSourceIndices);
 }
 
+namespace {
+// Reads the non-null value at 'row' directly from 'rawValues' when 'vector' is
+// FLAT-encoded (unpacking bit-packed booleans for T = bool), or falls back to
+// SimpleVector<T>::valueAt for constant/dictionary encodings.
+template <typename T>
+FOLLY_ALWAYS_INLINE T readVectorValue(
+    const BaseVector* vector,
+    const void* rawValues,
+    bool isFlat,
+    vector_size_t row) {
+  if (isFlat) {
+    VELOX_DCHECK_NOT_NULL(rawValues);
+    if constexpr (std::is_same_v<T, bool>) {
+      return bits::isBitSet(reinterpret_cast<const uint64_t*>(rawValues), row);
+    } else {
+      return reinterpret_cast<const T*>(rawValues)[row];
+    }
+  }
+  return vector->asUnchecked<SimpleVector<T>>()->valueAt(row);
+}
+
+// Writes an order-preserving, prefix-free byte encoding of 'stringValue' into
+// 'out' starting at 'offset', bounded by 'maxBytes':
+//   - Non-zero byte b -> b
+//   - Embedded 0x00   -> 0x00, 0x01
+//   - End of string   -> 0x00, 0x00
+// For descending order, every output byte is XORed with 0xFF. Returns true iff
+// the entire string and its 2-byte terminator fit within 'maxBytes'; if
+// truncated, writes as many order-preserving prefix bytes as fit and returns
+// false so callers fall back to full key comparison on ties.
+bool encodeStringPrefix(
+    StringView stringValue,
+    bool ascending,
+    uint8_t* out,
+    uint32_t maxBytes,
+    uint32_t& offset) {
+  const auto* data = reinterpret_cast<const uint8_t*>(stringValue.data());
+  const auto length = static_cast<uint32_t>(stringValue.size());
+  const uint8_t mask = ascending ? 0x00u : 0xFFu;
+  for (uint32_t i = 0; i < length; ++i) {
+    const uint8_t byte = data[i];
+    if (byte == 0x00u) {
+      if (offset + 2 > maxBytes) {
+        // When 1 byte remains, still write the leading 0x00 ^ mask byte so
+        // descending order (0xFF) sorts correctly against non-zero bytes.
+        if (offset < maxBytes) {
+          out[offset++] = 0x00u ^ mask;
+        }
+        return false;
+      }
+      out[offset++] = 0x00u ^ mask;
+      out[offset++] = 0x01u ^ mask;
+    } else {
+      if (offset >= maxBytes) {
+        return false;
+      }
+      out[offset++] = byte ^ mask;
+    }
+  }
+  // Write 2-byte 0x00, 0x00 terminator to mark end-of-string (distinct from
+  // escaped 0x00, 0x01) so subsequent sort keys can pack immediately after.
+  if (offset + 2 > maxBytes) {
+    if (offset < maxBytes) {
+      out[offset++] = 0x00u ^ mask;
+    }
+    return false;
+  }
+  out[offset++] = 0x00u ^ mask;
+  out[offset++] = 0x00u ^ mask;
+  return true;
+}
+} // namespace
+
+template <TypeKind Kind>
+bool SpillMergeStream::encodeKeyColumn(
+    const KeyColumnAccessor& accessor,
+    vector_size_t row,
+    uint8_t* out,
+    uint32_t& offset) {
+  using T = typename TypeTraits<Kind>::NativeType;
+  const bool isNull = accessor.isFlat
+      ? (accessor.rawNulls != nullptr &&
+         bits::isBitNull(accessor.rawNulls, row))
+      : accessor.vector->isNullAt(row);
+
+  if constexpr (std::is_same_v<T, StringView>) {
+    if (offset >= kCachedPrefixBytes) {
+      return false;
+    }
+    out[offset++] = (isNull == accessor.flags.nullsFirst) ? 0x00u : 0x01u;
+    if (isNull) {
+      return true;
+    }
+    return encodeStringPrefix(
+        readVectorValue<StringView>(
+            accessor.vector, accessor.rawValues, accessor.isFlat, row),
+        accessor.flags.ascending,
+        out,
+        kCachedPrefixBytes,
+        offset);
+  } else {
+    constexpr uint32_t kValueBytes = sizeof(T);
+    // Check full fixed-width key capacity independently of 'isNull' so null and
+    // non-null rows at the same prefix offset always stop at the same key and
+    // never confuse zero-padding with a nulls-first 0x00 marker.
+    if (offset + 1 + kValueBytes > kCachedPrefixBytes) {
+      return false;
+    }
+    out[offset++] = (isNull == accessor.flags.nullsFirst) ? 0x00u : 0x01u;
+    if (!isNull) {
+      const prefixsort::PrefixSortEncoder encoder(
+          accessor.flags.ascending, accessor.flags.nullsFirst);
+      alignas(uint64_t) char scratch[kValueBytes]{};
+      encoder.encodeNoNulls(
+          readVectorValue<T>(
+              accessor.vector, accessor.rawValues, accessor.isFlat, row),
+          scratch,
+          kValueBytes);
+      std::memcpy(out + offset, scratch, kValueBytes);
+    }
+    offset += kValueBytes;
+    return true;
+  }
+}
+
+template <TypeKind Kind>
+SpillMergeStream::KeyColumnAccessor SpillMergeStream::makeKeyAccessor(
+    const BaseVector* vector,
+    CompareFlags flags) {
+  using T = typename TypeTraits<Kind>::NativeType;
+  KeyColumnAccessor accessor;
+  accessor.vector = vector;
+  accessor.flags = flags;
+  accessor.encodeFn = &encodeKeyColumn<Kind>;
+  accessor.isFlat = (vector->encoding() == VectorEncoding::Simple::FLAT);
+  if (accessor.isFlat) {
+    accessor.rawNulls = vector->rawNulls();
+    if constexpr (std::is_same_v<T, bool>) {
+      accessor.rawValues =
+          vector->asUnchecked<FlatVector<bool>>()->rawValues<uint64_t>();
+    } else {
+      accessor.rawValues = vector->asUnchecked<FlatVector<T>>()->rawValues();
+    }
+  }
+  return accessor;
+}
+
+void SpillMergeStream::disablePrefixCache() {
+  prefixCacheEnabled_ = false;
+  hasCachedPrefix_ = false;
+  numCompletePrefixKeys_ = 0;
+  numSortingKeys_ = 0;
+  prefixComplete_ = false;
+  keyAccessors_.clear();
+}
+
+void SpillMergeStream::initBatchPrefixState() {
+  hasCachedPrefix_ = false;
+  numCompletePrefixKeys_ = 0;
+  numSortingKeys_ = 0;
+  prefixComplete_ = false;
+  keyAccessors_.clear();
+  if (!prefixCacheEnabled_ || closed_ || rowVector_ == nullptr || size_ == 0) {
+    return;
+  }
+
+  const auto& keys = sortingKeys();
+  numSortingKeys_ = static_cast<uint16_t>(keys.size());
+  const auto& children = rowVector_->children();
+  keyAccessors_.reserve(keys.size());
+  // Resolve raw column buffers and type-specialized encoders once per batch.
+  // Stop at the first non-encodable key (never skip over it) to preserve
+  // lexicographical key priority.
+  for (const auto& [channel, flags] : keys) {
+    const auto* child = children[channel]->loadedVector();
+    if (flags.equalsOnly ||
+        flags.nullHandlingMode !=
+            CompareFlags::NullHandlingMode::kNullAsValue ||
+        child->type()->providesCustomComparison() ||
+        !child->type()->isPrimitiveType() ||
+        child->typeKind() == TypeKind::UNKNOWN) {
+      break;
+    }
+    keyAccessors_.push_back(VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH(
+        makeKeyAccessor, child->typeKind(), child, flags));
+  }
+  if (!keyAccessors_.empty()) {
+    encodeCurrentRowPrefix();
+  }
+}
+
+void SpillMergeStream::encodeCurrentRowPrefix() {
+  VELOX_DCHECK_LT(index_, size_);
+  cachedPrefix_.fill(0);
+  auto* out = reinterpret_cast<uint8_t*>(cachedPrefix_.data());
+  uint32_t offset{0};
+  uint16_t completeKeys{0};
+  for (const auto& accessor : keyAccessors_) {
+    if (!accessor.encodeFn(accessor, index_, out, offset)) {
+      // Truncated strings still leave valid prefix bytes in 'out' for fast
+      // inequality, while 'completeKeys' excludes this key so 64-byte ties
+      // resume full comparison from this column.
+      break;
+    }
+    ++completeKeys;
+  }
+
+  // Byte-swap on little-endian CPUs so byte 0 sits in the most-significant bits
+  // for direct uint64_t '<' comparison.
+  static_assert(
+      std::endian::native == std::endian::little,
+      "SpillMergeStream prefix word comparison requires little-endian host");
+  const uint32_t usedWords{
+      (offset + static_cast<uint32_t>(sizeof(uint64_t)) - 1) /
+      static_cast<uint32_t>(sizeof(uint64_t))};
+  VELOX_DCHECK_LE(usedWords, kCachedPrefixWords);
+  for (uint32_t i{0}; i < usedWords; ++i) {
+    cachedPrefix_[i] = __builtin_bswap64(cachedPrefix_[i]);
+  }
+  numCompletePrefixKeys_ = completeKeys;
+  prefixComplete_ = (completeKeys == numSortingKeys_);
+  hasCachedPrefix_ = true;
+}
+
 void SpillMergeStream::pop() {
   VELOX_CHECK(!closed_);
   if (++index_ >= size_) {
     setNextBatch();
+  } else if (hasCachedPrefix_) {
+    encodeCurrentRowPrefix();
   }
 }
 
-int32_t SpillMergeStream::compare(const MergeStream& other) const {
+int32_t SpillMergeStream::compareKeysFrom(
+    const SpillMergeStream& otherStream,
+    size_t startKey) const {
   VELOX_CHECK(!closed_);
-  const auto& otherStream = static_cast<const SpillMergeStream&>(other);
   const auto& children = rowVector_->children();
   const auto& otherChildren = otherStream.current()->children();
-  for (const auto& [key, compareFlags] : sortingKeys()) {
+  const auto& keys = sortingKeys();
+  for (size_t i = startKey; i < keys.size(); ++i) {
+    const auto& [key, compareFlags] = keys[i];
     const auto result = children[key]
                             ->compare(
                                 otherChildren[key].get(),
@@ -118,12 +352,40 @@ int32_t SpillMergeStream::compare(const MergeStream& other) const {
   return 0;
 }
 
+int32_t SpillMergeStream::compareWithPrefix(
+    const SpillMergeStream& otherStream) const {
+  if (FOLLY_LIKELY(hasCachedPrefix_ && otherStream.hasCachedPrefix_)) {
+    for (uint32_t i = 0; i < kCachedPrefixWords; ++i) {
+      if (cachedPrefix_[i] != otherStream.cachedPrefix_[i]) {
+        return cachedPrefix_[i] < otherStream.cachedPrefix_[i] ? -1 : 1;
+      }
+    }
+    if (prefixComplete_ && otherStream.prefixComplete_) {
+      return 0;
+    }
+    return compareKeysFrom(
+        otherStream,
+        std::min(numCompletePrefixKeys_, otherStream.numCompletePrefixKeys_));
+  }
+  return compareKeysFrom(otherStream, 0);
+}
+
+int32_t SpillMergeStream::compare(const MergeStream& other) const {
+  VELOX_CHECK(!closed_);
+  return compareWithPrefix(static_cast<const SpillMergeStream&>(other));
+}
+
 void SpillMergeStream::close() {
   VELOX_CHECK(!closed_);
   closed_ = true;
   rowVector_.reset();
   decoded_.clear();
   rows_.resize(0);
+  keyAccessors_.clear();
+  numCompletePrefixKeys_ = 0;
+  numSortingKeys_ = 0;
+  hasCachedPrefix_ = false;
+  prefixComplete_ = false;
   index_ = 0;
   size_ = 0;
 }
@@ -378,13 +640,15 @@ SpillPartition::createOrderedReaderInternal(
     memory::MemoryPool* pool,
     folly::Executor* readAheadExecutor,
     exec::SpillStats* spillStats) {
+  const bool enablePrefixCache{files_.size() > 1};
   std::vector<std::unique_ptr<SpillMergeStream>> streams;
   streams.reserve(files_.size());
   for (auto& fileInfo : files_) {
     streams.push_back(
         FileSpillMergeStream::create(
             SpillReadFile::create(
-                fileInfo, bufferSize, pool, readAheadExecutor, spillStats)));
+                fileInfo, bufferSize, pool, readAheadExecutor, spillStats),
+            enablePrefixCache));
   }
   files_.clear();
   // Check if the partition is empty or not.
@@ -456,17 +720,15 @@ SpillFileInfo mergeSpillFiles(
     folly::Executor* readAheadExecutor,
     exec::SpillStats* spillStats) {
   VELOX_CHECK_GT(files.size(), 0);
+  const bool enablePrefixCache{files.size() > 1};
   std::vector<std::unique_ptr<SpillMergeStream>> streams;
   streams.reserve(files.size());
   for (const auto& fileInfo : files) {
     streams.push_back(
         FileSpillMergeStream::create(
             SpillReadFile::create(
-                fileInfo,
-                readBufferSize,
-                pool,
-                readAheadExecutor,
-                spillStats)));
+                fileInfo, readBufferSize, pool, readAheadExecutor, spillStats),
+            enablePrefixCache));
   }
   const auto batchRows = estimateOutputBatchRows(
       streams, mergeParams.maxBatchRows, mergeParams.maxBatchBytes);
@@ -662,7 +924,7 @@ std::unique_ptr<SpillMergeStream> ConcatFilesSpillMergeStream::create(
     std::vector<std::unique_ptr<SpillReadFile>> spillFiles) {
   auto spillStream = std::unique_ptr<ConcatFilesSpillMergeStream>(
       new ConcatFilesSpillMergeStream(id, std::move(spillFiles)));
-  spillStream->nextBatch();
+  spillStream->setNextBatch();
   return spillStream;
 }
 

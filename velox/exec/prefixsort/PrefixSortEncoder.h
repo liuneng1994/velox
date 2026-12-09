@@ -57,8 +57,9 @@ class PrefixSortEncoder {
     }
   }
 
-  /// @tparam T Type of value. Supported type are: uint64_t, int64_t, uint32_t,
-  /// int32_t, int16_t, uint16_t, float, double, Timestamp.
+  /// @tparam T Type of value. Supported types are: uint64_t, int64_t, uint32_t,
+  /// int32_t, int16_t, uint16_t, int8_t, bool, int128_t, float, double,
+  /// Timestamp, StringView.
   template <typename T>
   FOLLY_ALWAYS_INLINE void
   encodeNoNulls(T value, char* dest, uint32_t encodeSize) const;
@@ -181,6 +182,31 @@ FOLLY_ALWAYS_INLINE void PrefixSortEncoder::encodeNoNulls(
     char* dest,
     uint32_t encodeSize) const {
   encodeNoNulls(static_cast<uint16_t>(value ^ (1u << 15)), dest, encodeSize);
+}
+
+/// Flips the sign bit (0x80) to map int8_t into unsigned byte order, and
+/// inverts all bits when descending.
+template <>
+FOLLY_ALWAYS_INLINE void PrefixSortEncoder::encodeNoNulls(
+    int8_t value,
+    char* dest,
+    uint32_t /*encodeSize*/) const {
+  const uint8_t encoded{
+      static_cast<uint8_t>(static_cast<uint8_t>(value) ^ 0x80u)};
+  *reinterpret_cast<uint8_t*>(dest) =
+      ascending_ ? encoded : static_cast<uint8_t>(~encoded);
+}
+
+/// Encodes false as 0 and true as 1 so false sorts before true, and inverts
+/// all bits when descending.
+template <>
+FOLLY_ALWAYS_INLINE void PrefixSortEncoder::encodeNoNulls(
+    bool value,
+    char* dest,
+    uint32_t /*encodeSize*/) const {
+  const uint8_t encoded{value ? uint8_t{1} : uint8_t{0}};
+  *reinterpret_cast<uint8_t*>(dest) =
+      ascending_ ? encoded : static_cast<uint8_t>(~encoded);
 }
 
 template <>
