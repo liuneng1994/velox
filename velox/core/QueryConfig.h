@@ -823,6 +823,16 @@ class QueryConfig {
       false,
       "Enable prefix sort in spill instead of timsort.")
 
+  /// Maximum scratch memory in bytes per spill run for prefix-sort. 0 means no
+  /// byte limit.
+  VELOX_QUERY_CONFIG(
+      kSpillPrefixSortMaxBytes,
+      spillPrefixSortMaxBytes,
+      "spill_prefixsort_max_bytes",
+      uint64_t,
+      256ULL << 20,
+      "Maximum scratch bytes per spill run for prefix-sort. 0 means no limit.")
+
   /// Enables parallel single-copy gatherCopy batches during SortBuffer spill
   /// merge when a spill executor is configured.
   VELOX_QUERY_CONFIG(

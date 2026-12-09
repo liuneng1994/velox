@@ -126,6 +126,12 @@ class SpillerBase {
   // existed.
   inline SpillRun& createOrGetSpillRun(const SpillPartitionId& id);
 
+  // Returns the maximum number of rows per spill run that fit within
+  // 'prefixSortMaxBytes_' when prefix-sort is active, 0 if even 'minNumRows'
+  // exceeds 'prefixSortMaxBytes_' (falling back to timsort), or UINT64_MAX if
+  // no prefix-sort byte cap applies.
+  uint64_t maxPrefixSortRunRows() const;
+
   struct SpillStatus {
     const SpillPartitionId partitionId;
     const int32_t rowsWritten;
@@ -147,6 +153,13 @@ class SpillerBase {
   const RowTypePtr rowType_;
 
   const uint64_t maxSpillRunRows_;
+
+  // Maximum scratch memory in bytes per spill run for prefix-sort, cached from
+  // SpillConfig::prefixSortMaxBytes. Zero disables the byte cap.
+  const uint64_t prefixSortMaxBytes_;
+
+  // Per-fill-pass cached result of maxPrefixSortRunRows().
+  std::optional<uint64_t> cachedMaxPrefixSortRows_;
 
   const std::optional<SpillPartitionId> parentId_;
 
