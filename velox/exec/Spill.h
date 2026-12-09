@@ -17,6 +17,7 @@
 #pragma once
 
 #include <folly/container/F14Set.h>
+#include <array>
 
 #include <re2/re2.h>
 #include "velox/common/base/SpillConfig.h"
@@ -66,7 +67,7 @@ class SpillMergeStream : public MergeStream {
   }
 
   bool operator<(const MergeStream& other) const final {
-    return compare(other) < 0;
+    return compareWithPrefix(static_cast<const SpillMergeStream&>(other)) < 0;
   }
 
   int32_t compare(const MergeStream& other) const override;
@@ -113,6 +114,10 @@ class SpillMergeStream : public MergeStream {
 
   virtual void close();
 
+  // Disables normalized prefix caching on this stream (for example, when
+  // merging a single spill file where TreeOfLosers performs no comparisons).
+  void disablePrefixCache();
+
   // loads the next 'rowVector' and sets 'decoded_' if this is initialized.
   void setNextBatch() {
     nextBatch();
@@ -122,7 +127,12 @@ class SpillMergeStream : public MergeStream {
         decoded_[i].decode(*rowVector_->childAt(i), rows_);
       }
     }
+    initBatchPrefixState();
   }
+
+  // Initializes per-column key accessors for the current 'rowVector_' batch and
+  // encodes the normalized prefix for the initial row.
+  void initBatchPrefixState();
 
   void ensureDecodedValid(int32_t index) {
     int32_t oldSize = decoded_.size();
@@ -160,16 +170,91 @@ class SpillMergeStream : public MergeStream {
 
   // Covers all rows inn 'rowVector_' Set if 'decoded_' is non-empty.
   SelectivityVector rows_;
+
+ private:
+  // Number of 64-bit words in the inline normalized key prefix cache.
+  static constexpr uint32_t kCachedPrefixWords = 8;
+  static constexpr uint32_t kCachedPrefixBytes =
+      kCachedPrefixWords * sizeof(uint64_t);
+
+  // Per-column state cached for the current 'rowVector_' batch to encode
+  // normalized key prefixes without virtual dispatch on flat vectors.
+  struct KeyColumnAccessor {
+    using EncodeFn = bool (*)(
+        const KeyColumnAccessor& accessor,
+        vector_size_t row,
+        uint8_t* out,
+        uint32_t& offset);
+
+    // Loaded child vector for this sort key column.
+    const BaseVector* vector{nullptr};
+    // Raw null bitmap when 'isFlat' is true, or nullptr if non-null.
+    const uint64_t* rawNulls{nullptr};
+    // Raw values buffer when 'isFlat' is true.
+    const void* rawValues{nullptr};
+    // Type-specialized prefix encoder function for this column.
+    EncodeFn encodeFn{nullptr};
+    // Sort order and null placement flags for this key column.
+    CompareFlags flags;
+    // True when 'vector' uses FLAT encoding and supports raw buffer reads.
+    bool isFlat{false};
+  };
+
+  // Encodes a single key column at 'row' into 'out' starting at 'offset'.
+  template <TypeKind Kind>
+  static bool encodeKeyColumn(
+      const KeyColumnAccessor& accessor,
+      vector_size_t row,
+      uint8_t* out,
+      uint32_t& offset);
+
+  // Builds a KeyColumnAccessor for 'vector' with the given 'flags'.
+  template <TypeKind Kind>
+  static KeyColumnAccessor makeKeyAccessor(
+      const BaseVector* vector,
+      CompareFlags flags);
+
+  // Compares this stream's current row against 'otherStream' using the cached
+  // normalized prefix words first and falling back to 'compareKeysFrom' on tie.
+  int32_t compareWithPrefix(const SpillMergeStream& otherStream) const;
+
+  // Encodes the normalized prefix words for the current 'index_' row.
+  void encodeCurrentRowPrefix();
+
+  // Compares sort key columns starting from 'startKey' via BaseVector::compare.
+  int32_t compareKeysFrom(const SpillMergeStream& otherStream, size_t startKey)
+      const;
+
+  // Cached accessors for the leading prefix-encodable sort key columns.
+  std::vector<KeyColumnAccessor> keyAccessors_;
+  // Big-endian word-swapped 64-byte normalized key prefix for 'index_'.
+  std::array<uint64_t, kCachedPrefixWords> cachedPrefix_{{}};
+  // Number of leading sort keys fully encoded in 'cachedPrefix_'.
+  uint16_t numCompletePrefixKeys_{0};
+  // Total number of sort keys cached for the current batch.
+  uint16_t numSortingKeys_{0};
+  // True when prefix caching is enabled for this stream.
+  bool prefixCacheEnabled_{true};
+  // True when 'cachedPrefix_' holds a valid prefix for the current row.
+  bool hasCachedPrefix_{false};
+  // True when every sort key of the current row fit completely in
+  // 'cachedPrefix_'.
+  bool prefixComplete_{false};
 };
 
 /// A source of spilled RowVectors coming from a file.
 class FileSpillMergeStream : public SpillMergeStream {
  public:
   static std::unique_ptr<SpillMergeStream> create(
-      std::unique_ptr<SpillReadFile> spillFile) {
+      std::unique_ptr<SpillReadFile> spillFile,
+      bool enablePrefixCache) {
     auto spillStream = std::unique_ptr<SpillMergeStream>(
         new FileSpillMergeStream(std::move(spillFile)));
-    static_cast<FileSpillMergeStream*>(spillStream.get())->nextBatch();
+    if (!enablePrefixCache) {
+      static_cast<FileSpillMergeStream*>(spillStream.get())
+          ->disablePrefixCache();
+    }
+    static_cast<FileSpillMergeStream*>(spillStream.get())->setNextBatch();
     return spillStream;
   }
 
