@@ -16,12 +16,19 @@
 
 #pragma once
 
+#include <deque>
+#include <exception>
 #include "velox/exec/ContainerRowSerde.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/PrefixSort.h"
 #include "velox/exec/RowContainer.h"
 #include "velox/vector/BaseVector.h"
+
+namespace facebook::velox {
+template <typename T>
+class AsyncSource;
+} // namespace facebook::velox
 
 namespace facebook::velox::exec {
 class SortInputSpiller;
@@ -47,6 +54,15 @@ class SortBuffer {
   /// The runtime stat with the number of rows that noMoreInput() found
   /// already in sort order, and so output without sorting.
   static constexpr std::string_view kNumPresortedRows{"numPresortedRows"};
+
+  /// Runtime stats for parallel gatherCopy spill merge batches, peak prefetch
+  /// queue depth, and off-thread worker CPU time.
+  static constexpr std::string_view kNumParallelGatherBatches{
+      "numParallelGatherBatches"};
+  static constexpr std::string_view kMaxParallelGatherQueueDepth{
+      "maxParallelGatherQueueDepth"};
+  static constexpr std::string_view kParallelGatherCpuNanos{
+      "parallelGatherCpuNanos"};
 
   void addInput(const VectorPtr& input);
 
@@ -106,6 +122,72 @@ class SortBuffer {
   void getOutputWithoutSpill();
 
   void getOutputWithSpill();
+
+  // Collected source coordinates and pinned source batches popped from
+  // 'spillMerger_' for a single gatherCopy batch.
+  struct MergeBatchInputs {
+    // Source batch pointer per output row.
+    std::vector<const RowVector*> sources;
+    // Source row index within 'sources[row]' per output row.
+    std::vector<vector_size_t> sourceRows;
+    // Distinct spilled source batches kept alive until gatherCopy completes.
+    std::vector<RowVectorPtr> pinnedBatches;
+    // True for each output column channel that may receive a null value.
+    std::vector<bool> columnMayHaveNulls;
+    // True if every touched source column is FLAT-encoded without row nulls.
+    bool allSourcesFlat{true};
+  };
+
+  // Pairs an optional background gatherCopy task ('nullptr' when already
+  // complete) with driver-owned output and pinned source vectors so
+  // RowVectorPtrs are never captured or destroyed on worker threads.
+  struct PendingGatherTask {
+    // Async gatherCopy completion handle, or nullptr if already complete.
+    std::shared_ptr<AsyncSource<bool>> asyncTask;
+    // Gathered output batch ready to return once 'asyncTask' completes.
+    RowVectorPtr output;
+    // Spilled source batches kept alive until 'asyncTask' completes.
+    std::vector<RowVectorPtr> pinnedSources;
+    // Estimated output byte footprint accounted in 'inFlightGatherBytes_'.
+    uint64_t estimatedBytes{0};
+    // Exception captured if 'asyncTask' failed during memory reclamation.
+    std::exception_ptr error;
+  };
+
+  // Returns true when spilled output merge can dispatch gatherCopy batches in
+  // parallel onto 'spillConfig_->executor'.
+  bool canParallelGatherMerge() const;
+
+  // Returns true when another gather batch fits within batch-count and byte
+  // prefetch limits.
+  bool canPrefetchNextGatherBatch() const;
+
+  // Pops 'batchSize' ordered rows from 'spillMerger_' and records their source
+  // batches, row indices, and pinning metadata.
+  MergeBatchInputs collectMergeBatch(vector_size_t batchSize);
+
+  // Allocates an output batch and dispatches gatherCopy for 'batchSize' rows.
+  void scheduleParallelGatherBatch(vector_size_t batchSize);
+
+  // Pops the next completed batch from 'pendingGatherTasks_', releasing pinned
+  // source vectors on this thread.
+  RowVectorPtr popRawParallelGatherBatch();
+
+  // Returns an output RowVector of exact 'targetRows' from the parallel gather
+  // pipeline.
+  RowVectorPtr popNextParallelGatherBatch(vector_size_t targetRows);
+
+  // Emits accumulated parallel gather runtime stats onto thread-local operator
+  // stats on normal merge completion.
+  void recordParallelGatherStats();
+
+  // Waits for in-flight gather tasks during memory reclamation and releases
+  // their pinned source vectors while preserving gathered output rows.
+  void reclaimPendingGatherMemory() noexcept;
+
+  // Drains and discards all queued gather state on releaseRows() or teardown
+  // without allocating.
+  void drainPendingGatherTasks() noexcept;
 
   // Frees the accumulated rows once all of them have been returned as output. A
   // driver closes its operators only after the last one finishes, so a sort
@@ -189,5 +271,30 @@ class SortBuffer {
 
   // The number of rows that has been returned.
   uint64_t numOutputRows_{0};
+
+  // True if all output columns are scalar types, enabling lock-free parallel
+  // gatherCopy into pre-allocated FlatVectors.
+  bool allScalarColumns_{true};
+
+  // Number of spilled rows already popped from 'spillMerger_' into
+  // 'pendingGatherTasks_' when parallel gather merge is active.
+  uint64_t numDispatchedOutputRows_{0};
+
+  // Estimated output bytes currently held by 'pendingGatherTasks_' to cap
+  // speculative prefetch memory pressure.
+  uint64_t inFlightGatherBytes_{0};
+
+  // Accumulated runtime stats emitted once on merge completion / releaseRows().
+  uint64_t nextParallelGatherOrdinal_{0};
+  uint64_t numParallelGatherBatches_{0};
+  uint64_t parallelGatherCpuNanos_{0};
+  size_t maxParallelGatherQueueDepth_{0};
+
+  // Remainder slice when a caller varies 'maxOutputRows' across calls.
+  RowVectorPtr pendingOutput_;
+  vector_size_t pendingOutputOffset_{0};
+
+  // Queued gatherCopy batches in FIFO output order.
+  std::deque<PendingGatherTask> pendingGatherTasks_;
 };
 } // namespace facebook::velox::exec
