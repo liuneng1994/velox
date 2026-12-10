@@ -45,6 +45,20 @@ add_subdirectory(common)
 add_subdirectory(reader)
 add_subdirectory(writer)
 
+add_executable(velox_dwio_parquet_alp_test ParquetAlpTest.cpp)
+add_test(
+  NAME velox_dwio_parquet_alp_test
+  COMMAND velox_dwio_parquet_alp_test
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_link_libraries(
+  velox_dwio_parquet_alp_test
+  velox_dwio_parquet_reader
+  velox_dwio_parquet_writer
+  velox_vector_test_lib
+  velox_link_libs
+)
+
 add_executable(velox_dwio_parquet_tpch_test ParquetTpchTest.cpp)
 add_test(
   NAME velox_dwio_parquet_tpch_test

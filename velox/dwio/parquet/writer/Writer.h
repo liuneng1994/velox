@@ -127,6 +127,8 @@ struct ParquetWriterOptions : public dwio::common::FormatSpecificOptions {
   // folly/FBVector(https://github.com/facebook/folly/blob/main/folly/docs/FBVector.md#memory-handling).
   double bufferGrowRatio = 1.5;
 
+  /// Setting ALP selects it for FLOAT and DOUBLE leaves. Other leaves use
+  /// the default encoding and retain their dictionary settings.
   arrow::Encoding::type encoding = arrow::Encoding::kPlain;
 
   std::shared_ptr<CodecOptions> codecOptions;

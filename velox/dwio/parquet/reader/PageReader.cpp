@@ -16,6 +16,7 @@
 
 #include "velox/dwio/parquet/reader/PageReader.h"
 
+#include <array>
 #include <bit>
 
 #include <snappy.h>
@@ -31,6 +32,7 @@
 #include "velox/common/time/Timer.h"
 #include "velox/dwio/common/BufferUtil.h"
 #include "velox/dwio/common/ColumnVisitors.h"
+#include "velox/dwio/parquet/common/AlpEncoding.h"
 #include "velox/dwio/parquet/common/LevelConversion.h"
 #include "velox/dwio/parquet/common/ParquetRuntimeStats.h"
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
@@ -85,6 +87,68 @@ dictionaryByteSize(int32_t numValues, int32_t valueSize, uint32_t pageSize) {
 int levelBitWidth(int32_t maxLevel) {
   return static_cast<int>(std::bit_width(static_cast<uint64_t>(maxLevel)));
 }
+
+// Feeds fixed-width blocks to DirectDecoder without decoding skipped vectors.
+template <typename T>
+class AlpInputStream final : public dwio::common::SeekableInputStream {
+ public:
+  AlpInputStream(alp::Page page, std::span<T> decoded)
+      : page_(page), decoded_(decoded) {}
+
+  bool Next(const void** data, int32_t* size) override {
+    if (position_ == length()) {
+      return false;
+    }
+    const auto vectorBytes = page_.vectorSize() * sizeof(T);
+    const auto offset = position_ % vectorBytes;
+    const auto count = page_.decodeVector<T>(position_ / vectorBytes, decoded_);
+    *data = reinterpret_cast<const char*>(decoded_.data()) + offset;
+    *size = count * sizeof(T) - offset;
+    position_ += *size;
+    return true;
+  }
+
+  void BackUp(int32_t count) override {
+    VELOX_CHECK_GE(count, 0);
+    VELOX_CHECK_LE(count, position_);
+    position_ -= count;
+  }
+
+  bool SkipInt64(int64_t count) override {
+    VELOX_CHECK_GE(count, 0);
+    VELOX_CHECK_LE(
+        count, length() - position_, "Skip past end of Parquet ALP page");
+    position_ += count;
+    return true;
+  }
+
+  int64_t ByteCount() const override {
+    return position_;
+  }
+
+  void seekToPosition(dwio::common::PositionProvider& position) override {
+    const auto offset = position.next();
+    VELOX_CHECK_LE(offset, length());
+    position_ = offset;
+  }
+
+  std::string getName() const override {
+    return "Parquet ALP";
+  }
+
+  size_t positionSize() const override {
+    return 1;
+  }
+
+ private:
+  uint64_t length() const {
+    return page_.valueCount() * sizeof(T);
+  }
+
+  alp::Page page_;
+  std::span<T> decoded_;
+  uint64_t position_{0};
+};
 } // namespace
 
 void PageReader::seekToPage(int64_t row) {
@@ -334,6 +398,28 @@ void PageReader::updateRowInfoAfterPageSkipped() {
   }
 }
 
+int32_t PageReader::countNonNullsV1() const {
+  VELOX_CHECK_GE(numRepDefsInPage_, 0);
+  if (maxDefine_ == 0) {
+    return numRepDefsInPage_;
+  }
+  auto decoder = *wideDefineDecoder_;
+  std::array<int16_t, 256> levels;
+  int32_t count = 0;
+  int32_t remaining = numRepDefsInPage_;
+  while (remaining > 0) {
+    const auto batchSize =
+        std::min(remaining, static_cast<int32_t>(levels.size()));
+    VELOX_CHECK_EQ(
+        decoder.GetBatch(levels.data(), batchSize),
+        batchSize,
+        "Truncated Parquet ALP definition levels");
+    count += std::count(levels.begin(), levels.begin() + batchSize, maxDefine_);
+    remaining -= batchSize;
+  }
+  return count;
+}
+
 void PageReader::prepareDataPageV1(const PageHeader& pageHeader, int64_t row) {
   VELOX_CHECK(
       *pageHeader.type() == thrift::PageType::DATA_PAGE &&
@@ -420,12 +506,14 @@ void PageReader::prepareDataPageV1(const PageHeader& pageHeader, int64_t row) {
   encodedDataSize_ = pageEnd - pageData_;
 
   encoding_ = *pageHeader.data_page_header()->encoding();
+  const auto alpNonNullCount =
+      row != kRepDefOnly && encoding_ == Encoding::ALP ? countNonNullsV1() : 0;
   if (!hasChunkRepDefs_ && (numRowsInPage_ == kRowsUnknown || maxDefine_ > 1)) {
     readPageDefLevels();
   }
 
   if (row != kRepDefOnly) {
-    makeDecoder();
+    makeDecoder(alpNonNullCount);
   }
 }
 
@@ -489,6 +577,10 @@ void PageReader::prepareDataPageV2(const PageHeader& pageHeader, int64_t row) {
         levelBitWidth(maxDefine_));
   }
   pageData_ += levelsSize;
+  if (row == kRepDefOnly) {
+    // V2 repetition and definition levels are uncompressed.
+    return;
+  }
   // parquet.thrift uses "7: optional bool is_compressed = true;" but
   // FBThrift doesn't support "optional" and default value. The problem is
   // the previous code was checking if the flag is_set. If not, it would skip
@@ -502,10 +594,11 @@ void PageReader::prepareDataPageV2(const PageHeader& pageHeader, int64_t row) {
         pageData_,
         compressedPageSize - levelsSize,
         uncompressedPageSize - levelsSize);
-  }
-  if (row == kRepDefOnly) {
-    skipBytes(bytes, inputStream_.get(), bufferStart_, bufferEnd_);
-    return;
+  } else {
+    VELOX_CHECK_LE(
+        uncompressedPageSize,
+        compressedPageSize,
+        "Truncated uncompressed data page");
   }
 
   encodedDataSize_ = static_cast<int32_t>(uncompressedPageSize - levelsSize);
@@ -513,9 +606,15 @@ void PageReader::prepareDataPageV2(const PageHeader& pageHeader, int64_t row) {
   if (numRowsInPage_ == kRowsUnknown) {
     readPageDefLevels();
   }
-  if (row != kRepDefOnly) {
-    makeDecoder();
+  int32_t alpNonNullCount = 0;
+  if (encoding_ == Encoding::ALP) {
+    const auto numNulls = *pageHeader.data_page_header_v2()->num_nulls();
+    VELOX_CHECK_GE(numNulls, 0, "Invalid Parquet ALP null count");
+    VELOX_CHECK_LE(
+        numNulls, numRepDefsInPage_, "Invalid Parquet ALP null count");
+    alpNonNullCount = numRepDefsInPage_ - numNulls;
   }
+  makeDecoder(alpNonNullCount);
 }
 
 void PageReader::readDictionaryBytes(char* dest, int32_t numBytes) {
@@ -872,19 +971,8 @@ int32_t PageReader::getLengthsAndNulls(
   return bits.valuesRead;
 }
 
-template <typename T>
-inline std::enable_if_t<std::is_trivially_copyable_v<T>, T> SafeLoadAs(
-    const uint8_t* unaligned) {
-  std::remove_const_t<T> ret;
-  std::memcpy(&ret, unaligned, sizeof(T));
-  return ret;
-}
-
-void PageReader::makeDecoder() {
+void PageReader::makeDecoder(int32_t alpNonNullCount) {
   auto parquetType = type_->parquetType_.value();
-  auto pageDataSize = folly::Endian::little(
-      SafeLoadAs<uint32_t>(reinterpret_cast<const uint8_t*>(pageData_)));
-  const uint8_t parquetMagicNumberSize = 4;
   switch (encoding_) {
     case Encoding::RLE_DICTIONARY:
     case Encoding::PLAIN_DICTIONARY:
@@ -955,12 +1043,15 @@ void PageReader::makeDecoder() {
       break;
     case Encoding::RLE:
       switch (parquetType) {
-        case thrift::Type::BOOLEAN:
+        case thrift::Type::BOOLEAN: {
+          constexpr auto parquetMagicNumberSize = sizeof(uint32_t);
           VELOX_CHECK_GE(
               encodedDataSize_,
-              parquetMagicNumberSize,
+              static_cast<int32_t>(parquetMagicNumberSize),
               "Received invalid length : {} (corrupt data page?)",
               encodedDataSize_);
+          const auto pageDataSize =
+              folly::Endian::little(folly::loadUnaligned<uint32_t>(pageData_));
           VELOX_CHECK_LE(
               pageDataSize,
               static_cast<uint32_t>(encodedDataSize_ - parquetMagicNumberSize),
@@ -971,6 +1062,7 @@ void PageReader::makeDecoder() {
               pageData_ + encodedDataSize_,
               1);
           break;
+        }
         default:
           VELOX_UNSUPPORTED("RLE decoder only supports BOOLEAN");
       }
@@ -998,9 +1090,9 @@ void PageReader::makeDecoder() {
           typeBytes);
       auto numValues = encodedDataSize_ / typeBytes;
       dwio::common::ensureCapacity<char>(
-          bssDecodedData_, encodedDataSize_, &pool_);
+          decodedValues_, encodedDataSize_, &pool_);
       auto* dest =
-          reinterpret_cast<uint8_t*>(bssDecodedData_->asMutable<char>());
+          reinterpret_cast<uint8_t*>(decodedValues_->asMutable<char>());
       auto* src = reinterpret_cast<const uint8_t*>(pageData_);
       switch (parquetType) {
         case thrift::Type::FLOAT:
@@ -1015,9 +1107,36 @@ void PageReader::makeDecoder() {
       }
       directDecoder_ = std::make_unique<dwio::common::DirectDecoder<true>>(
           std::make_unique<dwio::common::SeekableArrayInputStream>(
-              bssDecodedData_->as<char>(), encodedDataSize_),
+              decodedValues_->as<char>(), encodedDataSize_),
           false,
           typeBytes);
+      break;
+    }
+    case Encoding::ALP: {
+      const alp::Page page(
+          std::span(
+              reinterpret_cast<const uint8_t*>(pageData_),
+              static_cast<size_t>(encodedDataSize_)),
+          alpNonNullCount);
+      const auto capacity = std::min(page.valueCount(), page.vectorSize());
+      auto makeAlpDecoder = [&]<typename T>() {
+        dwio::common::ensureCapacity<T>(decodedValues_, capacity, &pool_);
+        directDecoder_ = std::make_unique<dwio::common::DirectDecoder<true>>(
+            std::make_unique<AlpInputStream<T>>(
+                page, std::span(decodedValues_->asMutable<T>(), capacity)),
+            false,
+            sizeof(T));
+      };
+      switch (parquetType) {
+        case thrift::Type::FLOAT:
+          makeAlpDecoder.template operator()<float>();
+          break;
+        case thrift::Type::DOUBLE:
+          makeAlpDecoder.template operator()<double>();
+          break;
+        default:
+          VELOX_UNSUPPORTED("ALP encoding only supports FLOAT and DOUBLE");
+      }
       break;
     }
     case Encoding::DELTA_LENGTH_BYTE_ARRAY:

@@ -14,11 +14,13 @@
 
 velox_add_library(
   velox_dwio_parquet_common
+  AlpEncoding.cpp
   BloomFilter.cpp
   LevelComparison.cpp
   LevelConversion.cpp
   XxHasher.cpp
   HEADERS
+  AlpEncoding.h
   BitStreamUtilsInternal.h
   BloomFilter.h
   Hasher.h
@@ -30,6 +32,15 @@ velox_add_library(
   RleEncodingInternal.h
   XxHasher.h
 )
+
+# ALP specifies the rounding of two separate floating-point multiplications.
+if(VELOX_MONO_LIBRARY)
+  set_source_files_properties(
+    AlpEncoding.cpp TARGET_DIRECTORY velox PROPERTIES COMPILE_OPTIONS -fno-fast-math
+  )
+else()
+  set_source_files_properties(AlpEncoding.cpp PROPERTIES COMPILE_OPTIONS -fno-fast-math)
+endif()
 
 velox_link_libraries(
   velox_dwio_parquet_common

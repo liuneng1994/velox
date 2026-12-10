@@ -26,6 +26,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -46,6 +47,7 @@
 
 #include "velox/common/base/CheckedArithmetic.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/dwio/parquet/common/AlpEncoding.h"
 #include "velox/dwio/parquet/common/RleEncodingInternal.h"
 #include "velox/dwio/parquet/writer/arrow/Exception.h"
 #include "velox/dwio/parquet/writer/arrow/Platform.h"
@@ -1034,6 +1036,77 @@ void ByteStreamSplitEncoder<DType>::putSpaced(
     put(src, numValues);
   }
 }
+
+template <typename DType>
+class AlpEncoder : public EncoderImpl, virtual public TypedEncoder<DType> {
+ public:
+  using T = typename DType::CType;
+  using ArrowType = typename EncodingTraits<DType>::ArrowType;
+  using TypedEncoder<DType>::put;
+
+  AlpEncoder(const ColumnDescriptor* descr, MemoryPool* pool)
+      : EncoderImpl(descr, Encoding::kAlp, pool), values_(pool) {}
+
+  int64_t estimatedDataEncodedSize() override {
+    const auto numValues = values_.length() / sizeof(T);
+    return numValues == 0 ? 0 : alp::maxEncodedSize<T>(numValues);
+  }
+
+  std::shared_ptr<::arrow::Buffer> flushValues() override {
+    const auto numValues = values_.length() / sizeof(T);
+    const auto capacity = alp::maxEncodedSize<T>(numValues);
+    auto buffer = allocateBuffer(this->memoryPool(), capacity);
+    const auto encodedSize = alp::encode<T>(
+        {reinterpret_cast<const T*>(values_.data()), numValues},
+        {buffer->mutable_data(), capacity});
+    PARQUET_THROW_NOT_OK(buffer->Resize(encodedSize, false));
+    values_.Reset();
+    return buffer;
+  }
+
+  void put(const T* src, int numValues) override {
+    if (numValues > 0) {
+      PARQUET_THROW_NOT_OK(values_.Append(src, numValues * sizeof(T)));
+    }
+  }
+
+  void put(const ::arrow::Array& values) override {
+    if (values.type_id() != ArrowType::type_id) {
+      throw ParquetException(
+          "ALP cannot encode Arrow type " + values.type()->ToString() + " as " +
+          ArrowType::type_name());
+    }
+    const auto& data = *values.data();
+    putSpaced(
+        data.GetValues<T>(1),
+        static_cast<int>(data.length),
+        data.GetValues<uint8_t>(0, 0),
+        data.offset);
+  }
+
+  void putSpaced(
+      const T* src,
+      int numValues,
+      const uint8_t* validBits,
+      int64_t validBitsOffset) override {
+    if (numValues <= 0) {
+      return;
+    }
+    if (validBits == nullptr) {
+      put(src, numValues);
+      return;
+    }
+    PARQUET_THROW_NOT_OK(values_.Reserve(numValues * sizeof(T)));
+    auto* output =
+        reinterpret_cast<T*>(values_.mutable_data() + values_.length());
+    const auto numValidValues = util::internal::spacedCompress(
+        src, numValues, validBits, validBitsOffset, output);
+    values_.UnsafeAdvance(numValidValues * sizeof(T));
+  }
+
+ private:
+  ::arrow::BufferBuilder values_;
+};
 
 class DecoderImpl : virtual public Decoder {
  public:
@@ -4181,6 +4254,15 @@ std::unique_ptr<Encoder> makeEncoder(
       default:
         throw ParquetException(
             "BYTE_STREAM_SPLIT only supports FLOAT and DOUBLE");
+    }
+  } else if (encoding == Encoding::kAlp) {
+    switch (typeNum) {
+      case Type::kFloat:
+        return std::make_unique<AlpEncoder<FloatType>>(descr, pool);
+      case Type::kDouble:
+        return std::make_unique<AlpEncoder<DoubleType>>(descr, pool);
+      default:
+        throw ParquetException("ALP only supports FLOAT and DOUBLE");
     }
   } else if (encoding == Encoding::kDeltaBinaryPacked) {
     switch (typeNum) {

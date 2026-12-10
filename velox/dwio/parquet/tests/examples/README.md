@@ -802,6 +802,15 @@ annotation, definition level, repetition level, and compression when useful.
   generated with numpy (seed 42) and stored as float32; the reader test spot
   checks decoded values such as `float_val[0] = 0.49671414`.
 
+### `alp_rust_v1.parquet` and `alp_rust_v2.parquet`
+
+- Written by the Rust `parquet` crate 60.0.0. Each file has one row group
+  with 4,300 rows and two optional ALP columns, `f: FLOAT` and `d: DOUBLE`.
+  The V1 file is uncompressed. The V2 file uses ZSTD on its non-empty pages.
+- Each column has pages of 1,500, 1,500, and 1,300 rows. The middle page is
+  all null. `ParquetAlpTest.readsRustParquetFiles` verifies the nulls and
+  the bits of each non-null value, including NaN payloads and negative zero.
+
 ### `parquet-251.parquet`
 
 - Metadata: `created_by=parquet-mr version 1.6.0`, 5 rows, 1 row group,

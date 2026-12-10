@@ -484,6 +484,11 @@ enum Encoding {
       afterwards.
    */
   BYTE_STREAM_SPLIT = 9,
+
+  /** Adaptive Lossless floating-Point (ALP) encoding for FLOAT and DOUBLE.
+      See AlpEncoding.md in parquet-format 2.14.0.
+   */
+  ALP = 10,
 }
 
 /**

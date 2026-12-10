@@ -2917,9 +2917,15 @@ std::shared_ptr<ColumnWriter> ColumnWriter::make(
     std::unique_ptr<PageWriter> pager,
     const WriterProperties* properties) {
   const ColumnDescriptor* descr = metadata->descr();
-  const bool useDictionary = properties->dictionaryEnabled(descr->path()) &&
-      descr->physicalType() != Type::kBoolean;
+  const auto physicalType = descr->physicalType();
   Encoding::type encoding = properties->encoding(descr->path());
+  if (encoding == Encoding::kAlp && physicalType != Type::kFloat &&
+      physicalType != Type::kDouble) {
+    encoding = Encoding::kPlain;
+  }
+  const bool useDictionary = encoding != Encoding::kAlp &&
+      physicalType != Type::kBoolean &&
+      properties->dictionaryEnabled(descr->path());
 
   if (encoding == Encoding::kUnknown) {
     // TODO: Arrow uses RLE by default for boolean columns. Since Velox can't
@@ -2934,7 +2940,7 @@ std::shared_ptr<ColumnWriter> ColumnWriter::make(
   if (useDictionary) {
     encoding = properties->dictionaryIndexEncoding();
   }
-  switch (descr->physicalType()) {
+  switch (physicalType) {
     case Type::kBoolean:
       return std::make_shared<TypedColumnWriterImpl<BooleanType>>(
           metadata, std::move(pager), useDictionary, encoding, properties);

@@ -153,6 +153,8 @@ std::string encodingToString(Encoding::type t) {
       return "RLE_DICTIONARY";
     case Encoding::kByteStreamSplit:
       return "BYTE_STREAM_SPLIT";
+    case Encoding::kAlp:
+      return "ALP";
     default:
       return "UNKNOWN";
   }

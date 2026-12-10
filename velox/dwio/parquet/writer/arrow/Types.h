@@ -491,8 +491,9 @@ struct Encoding {
     kDeltaByteArray = 7,
     kRleDictionary = 8,
     kByteStreamSplit = 9,
+    kAlp = 10,
     // Should always be last element (except UNKNOWN).
-    kUndefined = 10,
+    kUndefined = 11,
     kUnknown = 999
   };
 };

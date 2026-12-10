@@ -227,7 +227,8 @@ class PageReader {
   void prepareDataPageV1(const thrift::PageHeader& pageHeader, int64_t row);
   void prepareDataPageV2(const thrift::PageHeader& pageHeader, int64_t row);
   void prepareDictionary(const thrift::PageHeader& pageHeader);
-  void makeDecoder();
+  void makeDecoder(int32_t alpNonNullCount);
+  int32_t countNonNullsV1() const;
 
   // For a non-top level leaf, reads the defs and sets 'leafNulls_' and
   // 'numRowsInPage_' accordingly. This is used for non-top level leaves when
@@ -576,10 +577,7 @@ class PageReader {
   std::unique_ptr<RleBpDataDecoder> rleBooleanDecoder_;
   // Add decoders for other encodings here.
 
-  // Scratch buffer for BYTE_STREAM_SPLIT decoded data. Separate from
-  // decompressedData_ to avoid overwriting the source when the page is
-  // compressed.
-  BufferPtr bssDecodedData_;
+  BufferPtr decodedValues_;
 };
 
 FOLLY_ALWAYS_INLINE dwio::common::compression::CompressionOptions
