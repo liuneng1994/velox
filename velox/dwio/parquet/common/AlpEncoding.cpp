@@ -22,7 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <tuple>
+#include <map>
 #include <type_traits>
 
 #include "velox/common/base/Exceptions.h"
@@ -221,110 +221,64 @@ VectorEncoding<T> evaluate(
 }
 
 template <typename T>
-std::span<const T> sampleValues(
-    std::span<const T> values,
-    std::array<T, kSampleSize>& output) {
-  const auto stride =
-      std::max(divideRoundUp(values.size(), kSampleSize), size_t{1});
-  const auto count = divideRoundUp(values.size(), stride);
-  for (size_t i = 0; i < count; ++i) {
-    output[i] = values[i * stride];
-  }
-  return {output.data(), count};
-}
-
-template <typename T>
-size_t sampleSizeBits(size_t count, const VectorEncoding<T>& encoding) {
-  return count * encoding.bitWidth +
-      encoding.exceptions * kExceptionSize<T> * 8;
-}
-
-template <typename T>
-size_t buildCandidates(
-    std::span<const T> values,
-    std::span<Parameters> output) {
-  struct Winner {
-    Parameters parameters;
-    size_t votes;
-  };
-  std::array<Winner, kTrainingVectors> winners{};
-  size_t numWinners = 0;
-  std::array<T, kSampleSize> sample;
-  const auto numVectors = divideRoundUp(values.size(), kVectorSize);
-  const auto stride = divideRoundUp(numVectors, kTrainingVectors);
-  for (size_t i = 0; i < numVectors; i += stride) {
-    const auto start = i * kVectorSize;
-    const auto sampled = sampleValues(
-        values.subspan(start, std::min(kVectorSize, values.size() - start)),
-        sample);
-    Parameters best{kMaxExponent<T>, kMaxExponent<T>};
-    auto bestSize = std::numeric_limits<size_t>::max();
-    for (uint8_t e = 0; e <= kMaxExponent<T>; ++e) {
-      for (uint8_t f = 0; f <= e; ++f) {
-        const Parameters candidate{e, f};
-        const auto encoding = evaluate(sampled, Scale<T>(candidate));
-        if (sampled.size() - encoding.exceptions < 2) {
-          continue;
-        }
-        const auto size = sampleSizeBits(sampled.size(), encoding);
-        // Higher exponents and factors win training ties.
-        if (size <= bestSize) {
-          best = candidate;
-          bestSize = size;
-        }
-      }
-    }
-    const auto end = winners.begin() + numWinners;
-    const auto found =
-        std::find_if(winners.begin(), end, [&](const auto& winner) {
-          return winner.parameters == best;
-        });
-    if (found == end) {
-      winners[numWinners++] = {best, 1};
-    } else {
-      ++found->votes;
-    }
-  }
-  std::sort(
-      winners.begin(),
-      winners.begin() + numWinners,
-      [](const auto& left, const auto& right) {
-        return std::tie(
-                   left.votes,
-                   left.parameters.exponent,
-                   left.parameters.factor) >
-            std::tie(
-                   right.votes,
-                   right.parameters.exponent,
-                   right.parameters.factor);
-      });
-  const auto count = std::min(numWinners, output.size());
-  for (size_t i = 0; i < count; ++i) {
-    output[i] = winners[i].parameters;
-  }
-  return count;
-}
-
-template <typename T>
 Parameters chooseParameters(
     std::span<const T> values,
-    std::span<const Parameters> candidates) {
-  auto best = candidates.front();
+    std::span<const Parameters> candidates,
+    bool training = false) {
+  auto best = training ? candidates.back() : candidates.front();
   if (candidates.size() == 1) {
     return best;
   }
   std::array<T, kSampleSize> sample;
-  const auto sampled = sampleValues(values, sample);
+  const auto stride = divideRoundUp(values.size(), kSampleSize);
+  const auto count = divideRoundUp(values.size(), stride);
+  for (size_t i = 0; i < count; ++i) {
+    sample[i] = values[i * stride];
+  }
+  const auto sampled = std::span<const T>(sample.data(), count);
   auto bestSize = std::numeric_limits<size_t>::max();
   for (const auto candidate : candidates) {
+    const auto encoding = evaluate(sampled, Scale<T>(candidate));
+    if (training && count - encoding.exceptions < 2) {
+      continue;
+    }
     const auto size =
-        sampleSizeBits(sampled.size(), evaluate(sampled, Scale<T>(candidate)));
-    if (size < bestSize) {
+        count * encoding.bitWidth + encoding.exceptions * kExceptionSize<T> * 8;
+    if (size < bestSize || (training && size == bestSize)) {
       best = candidate;
       bestSize = size;
     }
   }
   return best;
+}
+
+template <typename T>
+std::vector<Parameters> buildCandidates(std::span<const T> values) {
+  std::vector<Parameters> all;
+  for (uint8_t e = 0; e <= kMaxExponent<T>; ++e) {
+    for (uint8_t f = 0; f <= e; ++f) {
+      all.push_back({e, f});
+    }
+  }
+  std::map<Parameters, size_t> votes;
+  const auto numVectors = divideRoundUp(values.size(), kVectorSize);
+  const auto stride = divideRoundUp(numVectors, kTrainingVectors);
+  for (size_t i = 0; i < numVectors; i += stride) {
+    const auto start = i * kVectorSize;
+    ++votes[chooseParameters(
+        values.subspan(start, std::min(kVectorSize, values.size() - start)),
+        std::span<const Parameters>(all),
+        true)];
+  }
+  std::vector<Parameters> output;
+  for (const auto& [parameters, count] : votes) {
+    output.push_back(parameters);
+  }
+  std::ranges::sort(output, std::greater<>{}, [&](auto p) {
+    return std::pair{votes.at(p), p};
+  });
+  output.resize(std::min(output.size(), size_t{5}));
+  return output;
 }
 
 template <typename U>
@@ -361,11 +315,12 @@ template <typename T>
 size_t encodeVector(
     std::span<const T> values,
     Parameters parameters,
-    uint8_t* output,
-    Int<T>* integers,
-    uint8_t* exceptionMask) {
+    uint8_t* output) {
+  std::array<Int<T>, kVectorSize> integers;
+  std::array<uint8_t, kVectorSize> exceptionMask;
   const Scale<T> scale(parameters);
-  auto encoding = evaluate(values, scale, integers, exceptionMask);
+  auto encoding =
+      evaluate(values, scale, integers.data(), exceptionMask.data());
   const bool allExceptions =
       encoding.dataSize(values.size()) > values.size() * kExceptionSize<T>;
   if (allExceptions) {
@@ -509,8 +464,8 @@ size_t Encoder<T>::encode(
     std::span<const T> values,
     std::span<uint8_t> output) {
   VELOX_CHECK_GE(output.size(), maxEncodedSize<T>(values.size()));
-  if (numCandidates_ == 0 && !values.empty()) {
-    numCandidates_ = buildCandidates(values, std::span(candidates_));
+  if (candidates_.empty() && !values.empty()) {
+    candidates_ = buildCandidates(values);
   }
   output[0] = kAlpCompressionMode;
   output[1] = kForBitPacking;
@@ -520,29 +475,21 @@ size_t Encoder<T>::encode(
   const auto numVectors = divideRoundUp(values.size(), kVectorSize);
   auto* body = output.data() + kPageHeaderSize;
   size_t offset = numVectors * sizeof(uint32_t);
-  std::array<Int<T>, kVectorSize> integers;
-  std::array<uint8_t, kVectorSize> exceptionMask;
   for (size_t i = 0; i < numVectors; ++i) {
     const auto start = i * kVectorSize;
     const auto vector =
         values.subspan(start, std::min(kVectorSize, values.size() - start));
     const auto parameters =
-        chooseParameters(vector, std::span(candidates_).first(numCandidates_));
+        chooseParameters(vector, std::span<const Parameters>(candidates_));
     writeLittle(body + i * sizeof(uint32_t), static_cast<uint32_t>(offset));
-    offset += encodeVector(
-        vector,
-        parameters,
-        body + offset,
-        integers.data(),
-        exceptionMask.data());
+    offset += encodeVector(vector, parameters, body + offset);
   }
   return kPageHeaderSize + offset;
 }
 
 template <typename T>
 size_t encode(std::span<const T> values, std::span<uint8_t> output) {
-  Encoder<T> encoder;
-  return encoder.encode(values, output);
+  return Encoder<T>{}.encode(values, output);
 }
 
 template size_t Page::decodeVector<float>(size_t, std::span<float>) const;

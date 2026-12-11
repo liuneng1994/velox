@@ -19,10 +19,12 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <limits>
-#include <type_traits>
+#include <random>
 #include <vector>
 
+#include <folly/lang/Bits.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/Exceptions.h"
@@ -43,120 +45,72 @@ std::vector<uint8_t> encodePage(
     const std::vector<T>& values) {
   std::vector<uint8_t> output(maxEncodedSize<T>(values.size()));
   output.resize(encoder.encode(values, output));
+  const Page page(output, values.size());
+  std::array<T, 1024> decoded;
+  for (size_t start = 0; start < values.size(); start += decoded.size()) {
+    const auto count = std::min(decoded.size(), values.size() - start);
+    EXPECT_EQ(
+        page.template decodeVector<T>(start / decoded.size(), decoded), count);
+    EXPECT_EQ(
+        std::memcmp(decoded.data(), values.data() + start, count * sizeof(T)),
+        0);
+  }
   return output;
 }
 
 Parameters parameters(const std::vector<uint8_t>& data, size_t vector = 0) {
-  size_t offset = 0;
-  for (size_t i = 0; i < 4; ++i) {
-    offset |= size_t{data[7 + vector * 4 + i]} << (i * 8);
-  }
+  const auto offset = folly::Endian::little(
+      folly::loadUnaligned<uint32_t>(data.data() + 7 + vector * 4));
   return {data[7 + offset], data[8 + offset]};
 }
 
 template <typename T>
-void assertBits(
-    const std::vector<uint8_t>& data,
-    const std::vector<T>& expected) {
-  using U = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
-  const Page page(data, expected.size());
-  ASSERT_EQ(page.valueCount(), expected.size());
-  std::array<T, 1024> values;
-  for (size_t start = 0; start < expected.size(); start += values.size()) {
-    const auto count = std::min(values.size(), expected.size() - start);
-    ASSERT_EQ(
-        page.template decodeVector<T>(start / values.size(), values), count);
-    for (size_t i = 0; i < count; ++i) {
-      EXPECT_EQ(
-          std::bit_cast<U>(values[i]), std::bit_cast<U>(expected[start + i]));
-    }
-  }
-}
-
-template <typename T>
-void testCandidateLifecycle() {
+void testEncoder() {
   Encoder<T> encoder;
-  assertBits(encodePage(encoder, {}), std::vector<T>{});
-  const std::vector<T> coarse(1024, T{10000000});
-  const auto first = encodePage(encoder, coarse);
-  assertBits(first, coarse);
-  assertBits(encodePage(encoder, {}), std::vector<T>{});
-
+  encodePage(encoder, {});
+  const auto first = encodePage(encoder, std::vector<T>(1024, 0));
+  constexpr uint8_t maxExponent = sizeof(T) == 4 ? 10 : 18;
+  EXPECT_EQ(parameters(first), (Parameters{maxExponent, maxExponent}));
+  encodePage(encoder, {});
   const std::vector<T> fine(1024, static_cast<T>(1.2501));
   const auto next = encodePage(encoder, fine);
   EXPECT_EQ(parameters(next), parameters(first));
-  assertBits(next, fine);
+  Encoder<T> fresh;
+  EXPECT_LT(encodePage(fresh, fine).size(), next.size());
 
-  Encoder<T> newChunk;
-  const auto fresh = encodePage(newChunk, fine);
-  EXPECT_NE(parameters(fresh), parameters(first));
-  EXPECT_LT(fresh.size(), next.size());
-  assertBits(fresh, fine);
-}
-
-TEST(AlpEncodingTest, candidateLifecycle) {
-  testCandidateLifecycle<float>();
-  testCandidateLifecycle<double>();
-}
-
-template <typename T>
-void testMultipleCandidates() {
-  std::vector<T> first;
-  for (size_t i = 0; i < 8; ++i) {
-    first.insert(
-        first.end(), 1024, i % 2 == 0 ? T{10000000} : static_cast<T>(1.2501));
+  std::vector<T> values(8192);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = i / 1024 % 2 ? static_cast<T>(1.2501) : T{10000000};
   }
-  Encoder<T> encoder;
-  const auto encoded = encodePage(encoder, first);
-  ASSERT_NE(parameters(encoded), parameters(encoded, 1));
-  assertBits(encoded, first);
-  std::reverse(first.begin(), first.end());
-  const auto next = encodePage(encoder, first);
-  EXPECT_EQ(parameters(next), parameters(encoded, 1));
-  EXPECT_EQ(parameters(next, 1), parameters(encoded));
-  assertBits(next, first);
-}
+  Encoder<T> multiple;
+  const auto initial = encodePage(multiple, values);
+  ASSERT_NE(parameters(initial), parameters(initial, 1));
+  std::reverse(values.begin(), values.end());
+  const auto changed = encodePage(multiple, values);
+  EXPECT_EQ(parameters(changed), parameters(initial, 1));
+  EXPECT_EQ(parameters(changed, 1), parameters(initial));
 
-TEST(AlpEncodingTest, switchesWithinCandidateDirectory) {
-  testMultipleCandidates<float>();
-  testMultipleCandidates<double>();
-}
-
-template <typename T>
-void testRoundTrip() {
-  using U = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
+  std::mt19937_64 random(0x123456789abcdef);
   for (const auto count : {1, 3, 17, 255, 256, 257, 1023, 1024, 1025, 8193}) {
     SCOPED_TRACE(count);
-    std::vector<T> values(count);
-    uint64_t random = 0x123456789abcdef;
+    values.resize(count);
     for (auto& value : values) {
-      random ^= random << 13;
-      random ^= random >> 7;
-      random ^= random << 17;
-      value = std::bit_cast<T>(static_cast<U>(random));
+      const auto bits = random();
+      std::memcpy(&value, &bits, sizeof(T));
     }
     values[0] = -T{0};
     if (count > 1) {
       values[1] = std::numeric_limits<T>::infinity();
       values[2] = std::numeric_limits<T>::quiet_NaN();
     }
-    Encoder<T> encoder;
-    assertBits(encodePage(encoder, values), values);
+    Encoder<T> isolated;
+    encodePage(isolated, values);
   }
 }
 
-TEST(AlpEncodingTest, roundTripBitsAndTails) {
-  testRoundTrip<float>();
-  testRoundTrip<double>();
-}
-
-TEST(AlpEncodingTest, trainingTiePrefersHigherParameters) {
-  Encoder<float> floats;
-  const auto f = encodePage(floats, std::vector<float>(1024, 0));
-  EXPECT_EQ(parameters(f), (Parameters{10, 10}));
-  Encoder<double> doubles;
-  const auto d = encodePage(doubles, std::vector<double>(1024, 0));
-  EXPECT_EQ(parameters(d), (Parameters{18, 18}));
+TEST(AlpEncodingTest, encoder) {
+  testEncoder<float>();
+  testEncoder<double>();
 }
 
 TEST(AlpEncodingTest, floatPage) {
