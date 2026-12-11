@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -50,7 +51,27 @@ class Page {
 template <typename T>
 size_t maxEncodedSize(size_t count);
 
-/// Serialize the values (without nulls) and return the actual size.
+struct Parameters {
+  uint8_t exponent;
+  uint8_t factor;
+
+  bool operator==(const Parameters&) const = default;
+};
+
+/// Encode one column chunk, retaining candidates learned from its first
+/// nonempty page across subsequent pages.
+template <typename T>
+class Encoder {
+ public:
+  /// Serialize the values (without nulls) and return the actual size.
+  size_t encode(std::span<const T> values, std::span<uint8_t> output);
+
+ private:
+  std::array<Parameters, 5> candidates_{};
+  size_t numCandidates_{0};
+};
+
+/// Serialize a standalone page with a fresh candidate directory.
 template <typename T>
 size_t encode(std::span<const T> values, std::span<uint8_t> output);
 

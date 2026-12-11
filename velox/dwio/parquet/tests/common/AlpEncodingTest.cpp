@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <limits>
+#include <type_traits>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -34,6 +36,128 @@ constexpr std::array<uint8_t, 33> kFloatPage{
     0x00, 0x00, 0x03, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
     0x08, 0x04, 0x02, 0x00, 0xdd, 0x3a, 0x01, 0x00, 0x02, 0xe4, 0x03,
     0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x80, 0x12, 0x00, 0xc0, 0x7f};
+
+template <typename T>
+std::vector<uint8_t> encodePage(
+    Encoder<T>& encoder,
+    const std::vector<T>& values) {
+  std::vector<uint8_t> output(maxEncodedSize<T>(values.size()));
+  output.resize(encoder.encode(values, output));
+  return output;
+}
+
+Parameters parameters(const std::vector<uint8_t>& data, size_t vector = 0) {
+  size_t offset = 0;
+  for (size_t i = 0; i < 4; ++i) {
+    offset |= size_t{data[7 + vector * 4 + i]} << (i * 8);
+  }
+  return {data[7 + offset], data[8 + offset]};
+}
+
+template <typename T>
+void assertBits(
+    const std::vector<uint8_t>& data,
+    const std::vector<T>& expected) {
+  using U = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
+  const Page page(data, expected.size());
+  ASSERT_EQ(page.valueCount(), expected.size());
+  std::array<T, 1024> values;
+  for (size_t start = 0; start < expected.size(); start += values.size()) {
+    const auto count = std::min(values.size(), expected.size() - start);
+    ASSERT_EQ(
+        page.template decodeVector<T>(start / values.size(), values), count);
+    for (size_t i = 0; i < count; ++i) {
+      EXPECT_EQ(
+          std::bit_cast<U>(values[i]), std::bit_cast<U>(expected[start + i]));
+    }
+  }
+}
+
+template <typename T>
+void testCandidateLifecycle() {
+  Encoder<T> encoder;
+  assertBits(encodePage(encoder, {}), std::vector<T>{});
+  const std::vector<T> coarse(1024, T{10000000});
+  const auto first = encodePage(encoder, coarse);
+  assertBits(first, coarse);
+  assertBits(encodePage(encoder, {}), std::vector<T>{});
+
+  const std::vector<T> fine(1024, static_cast<T>(1.2501));
+  const auto next = encodePage(encoder, fine);
+  EXPECT_EQ(parameters(next), parameters(first));
+  assertBits(next, fine);
+
+  Encoder<T> newChunk;
+  const auto fresh = encodePage(newChunk, fine);
+  EXPECT_NE(parameters(fresh), parameters(first));
+  EXPECT_LT(fresh.size(), next.size());
+  assertBits(fresh, fine);
+}
+
+TEST(AlpEncodingTest, candidateLifecycle) {
+  testCandidateLifecycle<float>();
+  testCandidateLifecycle<double>();
+}
+
+template <typename T>
+void testMultipleCandidates() {
+  std::vector<T> first;
+  for (size_t i = 0; i < 8; ++i) {
+    first.insert(
+        first.end(), 1024, i % 2 == 0 ? T{10000000} : static_cast<T>(1.2501));
+  }
+  Encoder<T> encoder;
+  const auto encoded = encodePage(encoder, first);
+  ASSERT_NE(parameters(encoded), parameters(encoded, 1));
+  assertBits(encoded, first);
+  std::reverse(first.begin(), first.end());
+  const auto next = encodePage(encoder, first);
+  EXPECT_EQ(parameters(next), parameters(encoded, 1));
+  EXPECT_EQ(parameters(next, 1), parameters(encoded));
+  assertBits(next, first);
+}
+
+TEST(AlpEncodingTest, switchesWithinCandidateDirectory) {
+  testMultipleCandidates<float>();
+  testMultipleCandidates<double>();
+}
+
+template <typename T>
+void testRoundTrip() {
+  using U = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
+  for (const auto count : {1, 3, 17, 255, 256, 257, 1023, 1024, 1025, 8193}) {
+    SCOPED_TRACE(count);
+    std::vector<T> values(count);
+    uint64_t random = 0x123456789abcdef;
+    for (auto& value : values) {
+      random ^= random << 13;
+      random ^= random >> 7;
+      random ^= random << 17;
+      value = std::bit_cast<T>(static_cast<U>(random));
+    }
+    values[0] = -T{0};
+    if (count > 1) {
+      values[1] = std::numeric_limits<T>::infinity();
+      values[2] = std::numeric_limits<T>::quiet_NaN();
+    }
+    Encoder<T> encoder;
+    assertBits(encodePage(encoder, values), values);
+  }
+}
+
+TEST(AlpEncodingTest, roundTripBitsAndTails) {
+  testRoundTrip<float>();
+  testRoundTrip<double>();
+}
+
+TEST(AlpEncodingTest, trainingTiePrefersHigherParameters) {
+  Encoder<float> floats;
+  const auto f = encodePage(floats, std::vector<float>(1024, 0));
+  EXPECT_EQ(parameters(f), (Parameters{10, 10}));
+  Encoder<double> doubles;
+  const auto d = encodePage(doubles, std::vector<double>(1024, 0));
+  EXPECT_EQ(parameters(d), (Parameters{18, 18}));
+}
 
 TEST(AlpEncodingTest, floatPage) {
   const Page page(kFloatPage, 4);

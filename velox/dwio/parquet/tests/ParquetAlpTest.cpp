@@ -20,8 +20,10 @@
 #include <vector>
 
 #include "velox/dwio/common/BufferedInput.h"
+#include "velox/dwio/parquet/common/AlpEncoding.h"
 #include "velox/dwio/parquet/reader/ParquetReader.h"
 #include "velox/dwio/parquet/writer/Writer.h"
+#include "velox/dwio/parquet/writer/arrow/Encoding.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 namespace facebook::velox::parquet {
@@ -68,6 +70,32 @@ class ParquetAlpTest : public testing::Test, public test::VectorTestBase {
     }
   }
 };
+
+TEST_F(ParquetAlpTest, candidateDirectorySurvivesPageFlush) {
+  auto encoder =
+      arrow::makeTypedEncoder<arrow::FloatType>(arrow::Encoding::kAlp);
+  EXPECT_EQ(encoder->flushValues()->size(), 7);
+  const std::vector<float> coarse(1024, 10000000);
+  encoder->put(coarse);
+  const auto first = encoder->flushValues();
+  const std::vector<float> fine(1024, 1.2501);
+  encoder->put(fine);
+  const auto next = encoder->flushValues();
+  EXPECT_EQ(first->data()[11], next->data()[11]);
+  EXPECT_EQ(first->data()[12], next->data()[12]);
+  alp::Page page(
+      {next->data(), static_cast<size_t>(next->size())}, fine.size());
+  std::array<float, 1024> decoded;
+  ASSERT_EQ(page.decodeVector<float>(0, decoded), fine.size());
+  for (size_t i = 0; i < fine.size(); ++i) {
+    EXPECT_EQ(
+        std::bit_cast<uint32_t>(decoded[i]), std::bit_cast<uint32_t>(fine[i]));
+  }
+  auto newChunk =
+      arrow::makeTypedEncoder<arrow::FloatType>(arrow::Encoding::kAlp);
+  newChunk->put(fine);
+  EXPECT_LT(newChunk->flushValues()->size(), next->size());
+}
 
 TEST_F(ParquetAlpTest, roundTrip) {
   constexpr int kRows = 5211;

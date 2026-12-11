@@ -1056,7 +1056,7 @@ class AlpEncoder : public EncoderImpl, virtual public TypedEncoder<DType> {
     const auto numValues = values_.length() / sizeof(T);
     const auto capacity = alp::maxEncodedSize<T>(numValues);
     auto buffer = allocateBuffer(this->memoryPool(), capacity);
-    const auto encodedSize = alp::encode<T>(
+    const auto encodedSize = encoder_.encode(
         {reinterpret_cast<const T*>(values_.data()), numValues},
         {buffer->mutable_data(), capacity});
     PARQUET_THROW_NOT_OK(buffer->Resize(encodedSize, false));
@@ -1105,6 +1105,7 @@ class AlpEncoder : public EncoderImpl, virtual public TypedEncoder<DType> {
   }
 
  private:
+  alp::Encoder<T> encoder_;
   ::arrow::BufferBuilder values_;
 };
 
